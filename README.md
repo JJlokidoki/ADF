@@ -19,6 +19,7 @@ git clone https://github.com/JJlokidoki/ADF.git
 cd ADF
 go build -o farm
 sudo mv farm /usr/local/bin/
+cp ./config.toml.example ~/.farm/config.toml
 ```
 
 ## Конфигурация
