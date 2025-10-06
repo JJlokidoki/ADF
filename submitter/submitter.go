@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"farm/config"
-	"farm/database"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/JJlokidoki/ADF/config"
+	"github.com/JJlokidoki/ADF/database"
 )
 
 type FlagResponse struct {

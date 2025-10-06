@@ -5,10 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"farm/config"
-	"farm/database"
-	"farm/runner"
-	"farm/submitter"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,6 +17,11 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"github.com/JJlokidoki/ADF/config"
+	"github.com/JJlokidoki/ADF/database"
+	"github.com/JJlokidoki/ADF/runner"
+	"github.com/JJlokidoki/ADF/submitter"
 
 	"github.com/spf13/cobra"
 )
