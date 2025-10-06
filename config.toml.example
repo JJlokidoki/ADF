@@ -1,0 +1,25 @@
+[submitter]
+host = "forcad.bbhunters.ru"
+port = 8080
+path = "/flags"
+method = "PUT"
+token_header = "X-Team-Token"
+token = "6cb6a249e9f07333"
+batch_size = 50
+batch_timeout = "5s"
+round_time = 60
+
+[statuses]
+queued = ["timeout", "queued", "pending"]
+accepted = ["Flag accepted!", "accepted", "correct"]
+rejected = ["Flag is your own", "invalid", "denied", "too old", "expired"]
+
+[runner]
+script_timeout = "30s"
+max_concurrent_per_script = 10
+flag_regex = "[A-Z0-9]{31}="
+
+[targets]
+# ip_ranges = ["10.10.10.1-10.10.10.15"]
+domain_ranges = ["vulnbox1.bbhunters.ru:10000", "vulnbox2.bbhunters.ru:10000"]
+
