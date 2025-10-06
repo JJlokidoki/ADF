@@ -73,6 +73,11 @@ func main() {
 func runAttack(cmd *cobra.Command, args []string) error {
 	scriptPath := args[0]
 
+	// Проверяем существование файла
+	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
+		return fmt.Errorf("script file not found: %s", scriptPath)
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
@@ -286,6 +291,11 @@ func showScriptList(db *database.DB) error {
 
 func testExploit(cmd *cobra.Command, args []string) error {
 	scriptPath := args[0]
+
+	// Проверяем существование файла
+	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
+		return fmt.Errorf("script file not found: %s", scriptPath)
+	}
 
 	cfg, err := config.Load()
 	if err != nil {

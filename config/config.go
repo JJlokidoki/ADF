@@ -43,8 +43,10 @@ type RunnerConfig struct {
 }
 
 type TargetsConfig struct {
-	IPRanges     []string `toml:"ip_ranges"`
-	DomainRanges []string `toml:"domain_ranges"`
+	IPRanges        []string `toml:"ip_ranges"`
+	DomainRanges    []string `toml:"domain_ranges"`
+	TeamsCount      int      `toml:"teams_count"`
+	IPRangeTemplate string   `toml:"ip_range_template"`
 }
 
 const defaultConfig = `[submitter]
@@ -69,7 +71,14 @@ max_concurrent_per_script = 10
 flag_regex = "FLAG\\{[^}]+\\}"
 
 [targets]
-ip_ranges = ["10.10.10.1-10.10.10.15"]
+# Вариант 1: Автоматическая генерация из шаблона
+teams_count = 15
+ip_range_template = "10.10.*.1"
+
+# Вариант 2: Прямое указание IP (массив)
+# ip_ranges = ["10.10.1.1", "10.10.2.1", "10.10.3.1"]
+
+# Вариант 3: Домены
 # domain_ranges = ["team1.example.com", "team2.example.com"]
 `
 
@@ -103,25 +112,39 @@ func Load() (*Config, error) {
 }
 
 func (c *Config) ParseTargets() ([]string, error) {
-	// Приоритет у ip_ranges
-	if len(c.Targets.IPRanges) > 0 {
-		var ips []string
-		for _, r := range c.Targets.IPRanges {
-			parsed, err := parseIPRange(r)
-			if err != nil {
-				return nil, err
-			}
-			ips = append(ips, parsed...)
-		}
-		return ips, nil
+	// Приоритет 1: ip_range_template + teams_count
+	if c.Targets.IPRangeTemplate != "" && c.Targets.TeamsCount > 0 {
+		return c.generateIPsFromTemplate()
 	}
 
-	// Если ip_ranges пустой, используем domain_ranges
+	// Приоритет 2: ip_ranges (теперь только массив IP, без диапазонов)
+	if len(c.Targets.IPRanges) > 0 {
+		return c.Targets.IPRanges, nil
+	}
+
+	// Приоритет 3: domain_ranges
 	if len(c.Targets.DomainRanges) > 0 {
 		return c.Targets.DomainRanges, nil
 	}
 
-	return nil, fmt.Errorf("no targets specified: either ip_ranges or domain_ranges must be set")
+	return nil, fmt.Errorf("no targets specified: use ip_range_template+teams_count, ip_ranges, or domain_ranges")
+}
+
+func (c *Config) generateIPsFromTemplate() ([]string, error) {
+	template := c.Targets.IPRangeTemplate
+
+	// Проверяем наличие * в шаблоне
+	if !strings.Contains(template, "*") {
+		return nil, fmt.Errorf("ip_range_template must contain * as placeholder")
+	}
+
+	var ips []string
+	for i := 1; i <= c.Targets.TeamsCount; i++ {
+		ip := strings.Replace(template, "*", fmt.Sprintf("%d", i), 1)
+		ips = append(ips, ip)
+	}
+
+	return ips, nil
 }
 
 func parseIPRange(r string) ([]string, error) {

@@ -20,6 +20,13 @@ max_concurrent_per_script = 10
 flag_regex = "[A-Z0-9]{31}="
 
 [targets]
-# ip_ranges = ["10.10.10.1-10.10.10.15"]
-domain_ranges = ["vulnbox1.bbhunters.ru:10000", "vulnbox2.bbhunters.ru:10000"]
+# Вариант 1: Автоматическая генерация из шаблона (приоритет)
+# teams_count = 15
+# ip_range_template = "10.10.*.1"
+
+# Вариант 2: Прямое указание IP (массив)
+# ip_ranges = ["10.10.1.1", "10.10.2.1", "10.10.3.1"]
+
+# Вариант 3: Домены
+domain_ranges = ["http://vulnbox1.bbhunters.ru:10000", "http://vulnbox2.bbhunters.ru:10000"]
 
