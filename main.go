@@ -59,9 +59,16 @@ var testCmd = &cobra.Command{
 	RunE:  testExploit,
 }
 
+var shitCmd = &cobra.Command{
+	Use:   "shit <script_path>",
+	Short: "Run noise script without flag extraction or logging",
+	Args:  cobra.ExactArgs(1),
+	RunE:  runNoiseScript,
+}
+
 func init() {
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
-	rootCmd.AddCommand(runCmd, logsCmd, statsCmd, testCmd)
+	rootCmd.AddCommand(runCmd, logsCmd, statsCmd, testCmd, shitCmd)
 }
 
 func main() {
@@ -561,4 +568,125 @@ func runTestScript(ctx context.Context, scriptPath, targetIP string, flagRegex *
 	}
 
 	return output, flags, linesNoFlags, 0, nil
+}
+
+func runNoiseScript(cmd *cobra.Command, args []string) error {
+	scriptPath := args[0]
+
+	// Проверяем существование файла
+	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
+		return fmt.Errorf("script file not found: %s", scriptPath)
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("loading config: %w", err)
+	}
+
+	targets, err := cfg.ParseTargets()
+	if err != nil {
+		return fmt.Errorf("parsing targets: %w", err)
+	}
+
+	timeout, err := time.ParseDuration(cfg.Runner.ScriptTimeout)
+	if err != nil {
+		return fmt.Errorf("parsing timeout: %w", err)
+	}
+
+	roundTime := time.Duration(cfg.Submitter.RoundTime) * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigChan
+		slog.Info("shutting down...")
+		cancel()
+	}()
+
+	slog.Info("noise script started", "script", scriptPath, "targets", len(targets))
+
+	sem := make(chan struct{}, cfg.Runner.MaxConcurrentPerScript)
+	roundNum := 0
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+
+		roundNum++
+		roundStart := time.Now()
+		slog.Info("\033[31m==========THIS IS SHIT SCRIPT==========\033[0m")
+		slog.Info("starting round", "round", roundNum, "targets", len(targets))
+
+		done := make(chan struct{})
+		var activeJobs int
+
+		for _, target := range targets {
+			select {
+			case <-ctx.Done():
+				return nil
+			case sem <- struct{}{}:
+			}
+
+			activeJobs++
+			go func(targetIP string) {
+				defer func() {
+					<-sem
+					done <- struct{}{}
+				}()
+				executeNoiseScript(ctx, scriptPath, targetIP, timeout)
+			}(target)
+		}
+
+		for i := 0; i < activeJobs; i++ {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil
+			}
+		}
+
+		elapsed := time.Since(roundStart)
+		slog.Info("round completed", "round", roundNum, "duration", elapsed.Round(time.Second))
+
+		if roundTime > 0 {
+			waitTime := roundTime - elapsed
+			if waitTime > 0 {
+				select {
+				case <-time.After(waitTime):
+				case <-ctx.Done():
+					return nil
+				}
+			}
+		}
+	}
+}
+
+func executeNoiseScript(ctx context.Context, scriptPath, targetIP string, timeout time.Duration) {
+	scriptCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if strings.HasSuffix(scriptPath, ".py") {
+		cmd = exec.CommandContext(scriptCtx, "python3", scriptPath, targetIP)
+	} else if strings.HasSuffix(scriptPath, ".sh") {
+		cmd = exec.CommandContext(scriptCtx, "bash", scriptPath, targetIP)
+	} else {
+		cmd = exec.CommandContext(scriptCtx, scriptPath, targetIP)
+	}
+
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Run(); err != nil {
+		stderr := strings.TrimSpace(stderrBuf.String())
+		if stderr != "" {
+			slog.Error("script error", "target", targetIP, "stderr", stderr)
+		}
+	}
 }

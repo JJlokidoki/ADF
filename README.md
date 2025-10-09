@@ -171,6 +171,36 @@ farm run ./exploit.sh
 - Принимать целевой хост как **первый аргумент** (`$1` для bash, `sys.argv[1]` для Python)
 - Выводить флаги в **stdout** (по одному на строку или вместе с другим текстом)
 
+### Генерация шума (noise)
+
+```bash
+farm shit ./noise_script.py
+```
+
+Запускает скрипт-шумогенератор в бесконечном цикле.
+
+**Особенности:**
+- ✅ Использует те же параметры из конфига: `timeout`, `max_concurrent`, `round_time`, `targets`
+- 🔇 Минимальное логирование: только начало/окончание раунда и stderr при ошибках
+- ⚡ Не извлекает флаги, не пишет в БД, не отправляет на checksystem
+- 🎯 Идеально для скриптов, которые генерируют трафик без получения флагов
+
+**Что логируется:**
+- Старт скрипта с количеством целей
+- Начало каждого раунда
+- Окончание раунда с длительностью
+- Stderr при ошибках выполнения
+
+**Пример вывода:**
+```
+INFO noise script started script=./noise.py targets=10
+INFO starting round round=1 targets=10
+INFO round completed round=1 duration=2s
+INFO starting round round=2 targets=10
+ERROR script error target=10.10.5.1 stderr="Connection refused"
+INFO round completed round=2 duration=3s
+```
+
 ### Просмотр логов
 
 ```bash
@@ -237,6 +267,8 @@ IP Address              Total Flags  Valid Flags
 - 🛑 **Graceful shutdown** по Ctrl+C
 - 🕒 **GMT+3 таймзона** для всех временных меток
 - ✔️ **Проверка существования файла** перед запуском скрипта
+- 🔇 **Режим "noise"** (`farm shit`) для генерации трафика без извлечения флагов и логирования
+- 🚨 **Отображение ошибок скриптов** с exit code и полным выводом stderr/stdout
 
 ## Формат эксплоита
 
