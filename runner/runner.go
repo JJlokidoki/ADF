@@ -177,11 +177,26 @@ func (r *Runner) executeScript(ctx context.Context, targetIP string) error {
 	err = cmd.Wait()
 
 	exitStatus := "COMPLETED"
+	exitCode := 0
+
 	if err != nil {
 		if scriptCtx.Err() == context.DeadlineExceeded {
 			exitStatus = "TIMEOUT"
 		} else {
 			exitStatus = "CRASHED"
+			// Получаем exit code
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				exitCode = exitErr.ExitCode()
+			}
+		}
+	}
+
+	// Выводим вывод в консоль если exit code != 0
+	if exitCode != 0 {
+		fmt.Printf("\033[31m[ERROR] Script exited with code %d for target %s\033[0m\n", exitCode, targetIP)
+		output := outputBuf.String()
+		if output != "" {
+			fmt.Printf("=== Output ===\n\033[31m%s\n\033[0m", output)
 		}
 	}
 

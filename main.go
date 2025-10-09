@@ -335,11 +335,17 @@ func testExploit(cmd *cobra.Command, args []string) error {
 		fmt.Printf("[%d/%d] Testing %s... ", i+1, len(targets), target)
 
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		output, flags, linesNoFlags, err := runTestScript(ctx, scriptPath, target, flagRegex)
+		output, flags, linesNoFlags, exitCode, err := runTestScript(ctx, scriptPath, target, flagRegex)
 		cancel()
 
+		hasError := false
 		if err != nil {
-			fmt.Printf("❌ ERROR\n")
+			hasError = true
+			if exitCode > 0 {
+				fmt.Printf("❌ \033[31mERROR (exit code: %d)\033[0m\n", exitCode)
+			} else {
+				fmt.Printf("❌ ERROR\n")
+			}
 			fmt.Printf("  Error: %v\n", err)
 			errorCount++
 		} else {
@@ -380,13 +386,24 @@ func testExploit(cmd *cobra.Command, args []string) error {
 			}
 		}
 
-		fmt.Printf("  Output:\n")
-		if output != "" {
-			for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
-				fmt.Printf("    %s\n", line)
+		if hasError {
+			fmt.Printf("\033[31m  Output:\033[0m\n")
+			if output != "" {
+				for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+					fmt.Printf("\033[31m    %s\033[0m\n", line)
+				}
+			} else {
+				fmt.Printf("\033[31m    (no output)\033[0m\n")
 			}
 		} else {
-			fmt.Printf("    (no output)\n")
+			fmt.Printf("\033[31m  Output:\033[0m\n")
+			if output != "" {
+				for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+					fmt.Printf("\033[31m    %s\033[0m\n", line)
+				}
+			} else {
+				fmt.Printf("    (no output)\n")
+			}
 		}
 		fmt.Println()
 	}
@@ -504,7 +521,7 @@ func submitTestFlag(client *http.Client, cfg *config.Config, flag string) string
 	return "ERROR"
 }
 
-func runTestScript(ctx context.Context, scriptPath, targetIP string, flagRegex *regexp.Regexp) (string, []string, int, error) {
+func runTestScript(ctx context.Context, scriptPath, targetIP string, flagRegex *regexp.Regexp) (string, []string, int, int, error) {
 	var cmd *exec.Cmd
 	if strings.HasSuffix(scriptPath, ".py") {
 		cmd = exec.CommandContext(ctx, "python3", scriptPath, targetIP)
@@ -518,8 +535,12 @@ func runTestScript(ctx context.Context, scriptPath, targetIP string, flagRegex *
 	cmd.Stdout = &outputBuf
 	cmd.Stderr = &outputBuf
 
+	exitCode := 0
 	if err := cmd.Run(); err != nil {
-		return outputBuf.String(), nil, 0, err
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		}
+		return outputBuf.String(), nil, 0, exitCode, err
 	}
 
 	output := outputBuf.String()
@@ -539,5 +560,5 @@ func runTestScript(ctx context.Context, scriptPath, targetIP string, flagRegex *
 		}
 	}
 
-	return output, flags, linesNoFlags, nil
+	return output, flags, linesNoFlags, 0, nil
 }
