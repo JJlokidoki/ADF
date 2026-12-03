@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JJlokidoki/ADF/config"
+
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -16,17 +18,20 @@ type DB struct {
 }
 
 func Init() (*DB, error) {
-	homeDir, err := os.UserHomeDir()
+	farmDir, err := config.FarmDir()
 	if err != nil {
-		return nil, fmt.Errorf("getting home dir: %w", err)
+		return nil, err
 	}
 
-	farmDir := filepath.Join(homeDir, ".farm")
-	if err := os.MkdirAll(farmDir, 0755); err != nil {
+	return Open(filepath.Join(farmDir, "farm.db"))
+}
+
+// Open открывает (или создаёт) базу данных по указанному пути.
+func Open(dbPath string) (*DB, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
 		return nil, fmt.Errorf("creating farm dir: %w", err)
 	}
 
-	dbPath := filepath.Join(farmDir, "farm.db")
 	db, err := sql.Open("sqlite3", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("opening db: %w", err)
@@ -78,39 +83,112 @@ func createTables(db *sql.DB) error {
 		return err
 	}
 
-	// Миграция: добавляем duplicate_count если не существует
-	_, err = db.Exec(`
-		ALTER TABLE flags ADD COLUMN duplicate_count INTEGER DEFAULT 0;
-	`)
-	// Игнорируем ошибку если колонка уже существует
+	return addDuplicateCountColumn(db)
+}
 
-	return nil
+// addDuplicateCountColumn добавляет duplicate_count в базы, созданные ранними версиями.
+func addDuplicateCountColumn(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(flags)")
+	if err != nil {
+		return fmt.Errorf("reading flags columns: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk); err != nil {
+			return fmt.Errorf("reading flags columns: %w", err)
+		}
+		if name == "duplicate_count" {
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading flags columns: %w", err)
+	}
+
+	_, err = db.Exec("ALTER TABLE flags ADD COLUMN duplicate_count INTEGER DEFAULT 0")
+	return err
 }
 
 func (db *DB) AddFlag(flagText, sourceScript, targetIP string) (bool, error) {
-	// Проверяем существует ли флаг
-	var count int
-	err := db.QueryRow("SELECT COUNT(*) FROM flags WHERE flag_text = ?", flagText).Scan(&count)
+	// Проверка на существование и вставка идут одним выражением, чтобы одинаковые флаги,
+	// найденные параллельно запущенными скриптами, не вставились дважды
+	now := time.Now()
+	res, err := db.Exec(
+		"INSERT OR IGNORE INTO flags (flag_text, status, source_script, target_ip, created_at, updated_at, duplicate_count) VALUES (?, 'NEW', ?, ?, ?, ?, 0)",
+		flagText, sourceScript, targetIP, now, now,
+	)
 	if err != nil {
 		return false, err
 	}
 
-	now := time.Now()
-	if count > 0 {
-		// Флаг уже существует - инкрементируем счетчик дубликатов
-		_, err := db.Exec(
-			"UPDATE flags SET duplicate_count = duplicate_count + 1, updated_at = ? WHERE flag_text = ?",
-			now, flagText,
-		)
-		return true, err
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if inserted > 0 {
+		// Новый флаг
+		return false, nil
 	}
 
-	// Новый флаг
+	// Флаг уже существует - инкрементируем счетчик дубликатов
 	_, err = db.Exec(
-		"INSERT INTO flags (flag_text, status, source_script, target_ip, created_at, updated_at, duplicate_count) VALUES (?, 'NEW', ?, ?, ?, ?, 0)",
-		flagText, sourceScript, targetIP, now, now,
+		"UPDATE flags SET duplicate_count = duplicate_count + 1, updated_at = ? WHERE flag_text = ?",
+		now, flagText,
 	)
-	return false, err
+	return true, err
+}
+
+// GetFlagsWithStatus возвращает флаги скрипта с одним из указанных статусов.
+func (db *DB) GetFlagsWithStatus(scriptPath string, statuses ...string) ([]string, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(statuses)), ", ")
+	args := make([]any, 0, len(statuses)+1)
+	args = append(args, scriptPath)
+	for _, status := range statuses {
+		args = append(args, status)
+	}
+
+	rows, err := db.Query(
+		"SELECT flag_text FROM flags WHERE source_script = ? AND status IN ("+placeholders+")",
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var flags []string
+	for rows.Next() {
+		var flag string
+		if err := rows.Scan(&flag); err != nil {
+			return nil, err
+		}
+		flags = append(flags, flag)
+	}
+
+	return flags, rows.Err()
+}
+
+// CountValidFlags возвращает, сколько флагов скрипта принято checksystem.
+func (db *DB) CountValidFlags(scriptPath string) (int, error) {
+	var count int
+	err := db.QueryRow(
+		"SELECT COUNT(*) FROM flags WHERE source_script = ? AND status = 'VALID'",
+		scriptPath,
+	).Scan(&count)
+	return count, err
 }
 
 func (db *DB) UpdateFlagStatus(flagText, status string) error {

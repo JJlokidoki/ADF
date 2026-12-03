@@ -4,7 +4,7 @@ port = 8080
 path = "/flags"
 method = "PUT"
 token_header = "X-Team-Token"
-token = "6cb6a249e9f07333"
+token = "your-team-token-here"
 batch_size = 50
 batch_timeout = "5s"
 round_time = 60
@@ -12,15 +12,23 @@ round_time = 60
 [statuses]
 queued = ["timeout", "queued", "pending"]
 accepted = ["Flag accepted!", "accepted", "correct"]
-rejected = ["Flag is your own", "invalid", "denied", "too old", "expired"]
+rejected = ["Flag is your own", "invalid", "incorrect", "denied", "too old", "expired"]
 
 [runner]
 script_timeout = "30s"
 max_concurrent_per_script = 10
 flag_regex = "[A-Z0-9]{31}="
+# Скрипт, который alert_rounds раундов подряд не получает принятых checksystem
+# флагов, вызывает предупреждение, а после ceil(alert_rounds * 1.5) раундов
+# останавливается. Дубликаты и отклонённые флаги приравниваются к отсутствию.
+# 0 выключает.
+alert_rounds = 5
 
 [targets]
-# Вариант 1: Автоматическая генерация из шаблона (приоритет)
+# Укажите цели одним из трёх вариантов. Если задано несколько,
+# используется вариант с наименьшим номером.
+#
+# Вариант 1: Автоматическая генерация из шаблона
 # teams_count = 15
 # ip_range_template = "10.10.*.1"
 
@@ -30,3 +38,16 @@ flag_regex = "[A-Z0-9]{31}="
 # Вариант 3: Домены
 domain_ranges = ["http://vulnbox1.bbhunters.ru:10000", "http://vulnbox2.bbhunters.ru:10000"]
 
+# Цели, которые не нужно атаковать (например, адрес своей команды)
+# exclude_targets = ["10.10.5.1"]
+
+[server]
+# Адрес, на котором farm server принимает скрипты от клиентов
+listen = "0.0.0.0:8081"
+
+[client]
+# Адрес удалённой фермы для флага -r (--remote)
+# server = "http://10.10.10.1:8081"
+# Секрет удалённой фермы: печатается при запуске farm server и хранится
+# на сервере в файле server_secret
+# secret = "0123456789abcdef0123456789abcdef"

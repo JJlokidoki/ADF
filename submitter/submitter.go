@@ -15,155 +15,210 @@ import (
 	"github.com/JJlokidoki/ADF/database"
 )
 
+// RequestTimeout ограничивает один HTTP-запрос к checksystem.
+const RequestTimeout = 10 * time.Second
+
+// Повторы при временных сбоях (checksystem недоступен, 429, 5xx).
+// Переменные, а не константы, чтобы тесты могли их ускорить.
+var (
+	maxRetries     = 3
+	retryBaseDelay = 2 * time.Second
+	retryMaxDelay  = 8 * time.Second
+)
+
+// flushTimeout ограничивает отправку последнего батча при завершении работы.
+const flushTimeout = 3 * time.Second
+
+// maxResponseSize ограничивает размер читаемого ответа checksystem.
+const maxResponseSize = 1 << 20
+
 type FlagResponse struct {
 	Flag string `json:"flag"`
 	Msg  string `json:"msg"`
 }
 
 type Submitter struct {
-	db       *database.DB
-	cfg      *config.Config
-	flagChan <-chan string
-	client   *http.Client
+	db        *database.DB
+	cfg       *config.Config
+	flagChan  <-chan string
+	client    *http.Client
+	flushChan chan flushRequest
+}
+
+// flushRequest просит Run немедленно отправить накопленный батч;
+// результат отправки приходит в reply.
+type flushRequest struct {
+	ctx   context.Context
+	reply chan error
 }
 
 func New(db *database.DB, cfg *config.Config, flagChan <-chan string) *Submitter {
 	return &Submitter{
-		db:       db,
-		cfg:      cfg,
-		flagChan: flagChan,
-		client:   &http.Client{},
+		db:        db,
+		cfg:       cfg,
+		flagChan:  flagChan,
+		client:    &http.Client{Timeout: RequestTimeout},
+		flushChan: make(chan flushRequest),
+	}
+}
+
+func (s *Submitter) batchSize() int {
+	if size := s.cfg.Submitter.BatchSize; size > 0 {
+		return size
+	}
+	return 1
+}
+
+func (s *Submitter) batchTimeout() time.Duration {
+	if d := s.cfg.Submitter.BatchTimeout; d > 0 {
+		return d
+	}
+	return 5 * time.Second
+}
+
+// Flush просит немедленно отправить накопленный батч вместе с флагами, которые
+// не удалось отправить раньше, и ждёт ответа checksystem. Ошибка означает, что
+// ответ за время жизни ctx не получен: флаги будут отправлены повторно при
+// следующем Flush или вместе со следующим батчем.
+func (s *Submitter) Flush(ctx context.Context) error {
+	req := flushRequest{ctx: ctx, reply: make(chan error, 1)}
+	select {
+	case s.flushChan <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	select {
+	case err := <-req.reply:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 func (s *Submitter) Run(ctx context.Context) error {
-	batchSize := s.cfg.Submitter.BatchSize
-	if batchSize <= 0 {
-		batchSize = 1
-	}
-
-	batchTimeout := s.cfg.Submitter.BatchTimeout
-	if batchTimeout <= 0 {
-		batchTimeout = 5 * time.Second
-	}
+	batchSize := s.batchSize()
+	batchTimeout := s.batchTimeout()
 
 	var batch []string
+	// Флаги, которые не удалось отправить: уходят повторно вместе со следующим батчем
+	var unsent []string
+	// submit отправляет флаги вместе с не дошедшими в прошлый раз и запоминает
+	// те, что снова не доставлены, до следующей попытки
+	submit := func(ctx context.Context, flags []string) error {
+		flags = append(unsent, flags...)
+		unsent = nil
+
+		var err error
+		unsent, err = s.submitBatch(ctx, flags)
+		return err
+	}
+
 	timer := time.NewTimer(batchTimeout)
 	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			// Флаги, которые скрипты успели найти, собираем и отправляем
+			s.drainFlags(&batch)
 			if len(batch) > 0 {
-				s.submitBatch(batch)
+				// Контекст фермы уже отменён, поэтому для последнего батча создаём отдельный
+				flushCtx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+				submit(flushCtx, batch)
+				cancel()
 			}
 			return ctx.Err()
 
 		case flag := <-s.flagChan:
 			batch = append(batch, flag)
+			// Отмечаем сразу при получении, чтобы раунд не отправил флаг повторно как не отправленный
+			s.setStatus(flag, "SENT")
 			if len(batch) >= batchSize {
-				s.submitBatch(batch)
+				submit(ctx, batch)
 				batch = nil
-				timer.Reset(batchTimeout)
+				resetTimer(timer, batchTimeout)
 			}
 
 		case <-timer.C:
 			if len(batch) > 0 {
-				s.submitBatch(batch)
+				submit(ctx, batch)
 				batch = nil
 			}
-			timer.Reset(batchTimeout)
+			resetTimer(timer, batchTimeout)
+
+		case req := <-s.flushChan:
+			// Сначала забираем из канала всё, что скрипты уже нашли, иначе флаг,
+			// отправленный вперегонки с запросом, выпал бы из батча
+			s.drainFlags(&batch)
+			// Отправка ограничена временем того, кто ждёт ответ, а не временем жизни фермы
+			req.reply <- submit(req.ctx, batch)
+			batch = nil
+			resetTimer(timer, batchTimeout)
 		}
 	}
 }
 
-func (s *Submitter) submitBatch(flags []string) {
-	if len(flags) == 0 {
-		return
-	}
-
-	url := fmt.Sprintf("http://%s:%d%s", s.cfg.Submitter.Host, s.cfg.Submitter.Port, s.cfg.Submitter.Path)
-
-	payload, err := json.Marshal(flags)
-	if err != nil {
-		slog.Error("failed to marshal flags", "error", err)
-		for _, flag := range flags {
-			s.db.UpdateFlagStatus(flag, "ERROR")
-		}
-		return
-	}
-
-	req, err := http.NewRequest(s.cfg.Submitter.Method, url, bytes.NewBuffer(payload))
-	if err != nil {
-		slog.Error("failed to create request", "error", err)
-		for _, flag := range flags {
-			s.db.UpdateFlagStatus(flag, "ERROR")
-		}
-		return
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	if s.cfg.Submitter.TokenHeader != "" && s.cfg.Submitter.Token != "" {
-		req.Header.Set(s.cfg.Submitter.TokenHeader, s.cfg.Submitter.Token)
-	}
-
-	for _, flag := range flags {
-		if err := s.db.UpdateFlagStatus(flag, "SENT"); err != nil {
-			slog.Error("failed to update flag status to SENT", "error", err)
-		}
-	}
-
-	var body []byte
-	var responses []FlagResponse
-	retryCount := 0
-
+// drainFlags переносит в батч все флаги, которые уже ждут в канале.
+func (s *Submitter) drainFlags(batch *[]string) {
 	for {
-		resp, err := s.client.Do(req)
-		if err != nil {
-			slog.Error("failed to send request", "error", err, "batch_size", len(flags))
-			for _, flag := range flags {
-				s.db.UpdateFlagStatus(flag, "ERROR")
-			}
+		select {
+		case flag := <-s.flagChan:
+			*batch = append(*batch, flag)
+			s.setStatus(flag, "SENT")
+		default:
 			return
 		}
+	}
+}
 
-		body, err = io.ReadAll(resp.Body)
-		resp.Body.Close()
+// resetTimer заново запускает таймер, отбрасывая необработанное срабатывание.
+func resetTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
+}
 
+// submitBatch отправляет флаги частями не больше batch_size. Если какая-то часть
+// не доставлена, следующие части не отправляются. Возвращает флаги, которые
+// доставить не удалось, с ошибкой последней попытки.
+func (s *Submitter) submitBatch(ctx context.Context, flags []string) ([]string, error) {
+	batchSize := s.batchSize()
+	for len(flags) > batchSize {
+		notSent, err := s.submitChunk(ctx, flags[:batchSize])
 		if err != nil {
-			slog.Error("failed to read response", "error", err)
-			return
+			rest := flags[batchSize:]
+			s.markNotSent(rest)
+			return append(notSent, rest...), err
 		}
+		flags = flags[batchSize:]
+	}
+	return s.submitChunk(ctx, flags)
+}
 
-		// Если получили 429, ждем 2 секунды и повторяем
-		if resp.StatusCode == 429 {
-			retryCount++
-			slog.Warn("rate limit exceeded, retrying", "retry", retryCount, "wait", "2s")
-			time.Sleep(2 * time.Second)
+// markNotSent помечает флаги ошибкой отправки, чтобы они ушли повторно.
+func (s *Submitter) markNotSent(flags []string) {
+	for _, flag := range flags {
+		s.setStatus(flag, "ERROR")
+	}
+}
 
-			// Создаем новый запрос (старый уже использован)
-			req, err = http.NewRequest(s.cfg.Submitter.Method, url, bytes.NewBuffer(payload))
-			if err != nil {
-				slog.Error("failed to create retry request", "error", err)
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			if s.cfg.Submitter.TokenHeader != "" && s.cfg.Submitter.Token != "" {
-				req.Header.Set(s.cfg.Submitter.TokenHeader, s.cfg.Submitter.Token)
-			}
-			continue
-		}
-
-		// Если статус не 429, выходим из цикла
-		break
+// submitChunk отправляет флаги одним запросом и записывает вердикты checksystem.
+// Если отправка не удалась, возвращает те же флаги как не доставленные.
+func (s *Submitter) submitChunk(ctx context.Context, flags []string) ([]string, error) {
+	if len(flags) == 0 {
+		return nil, nil
 	}
 
-	if err := json.Unmarshal(body, &responses); err != nil {
-		slog.Error("failed to parse response JSON", "error", err, "body", string(body))
-		for _, flag := range flags {
-			s.db.UpdateFlagStatus(flag, "ERROR")
-		}
-		return
+	responses, err := SubmitFlags(ctx, s.client, s.cfg, flags)
+	if err != nil {
+		slog.Error("failed to submit flags", "error", err, "batch_size", len(flags))
+		s.markNotSent(flags)
+		return flags, err
 	}
 
 	// Создаем карту для статусов и сообщений
@@ -173,9 +228,8 @@ func (s *Submitter) submitBatch(flags []string) {
 	}
 	flagInfoMap := make(map[string]FlagInfo)
 	for _, resp := range responses {
-		status := s.determineStatus(resp.Msg)
 		flagInfoMap[resp.Flag] = FlagInfo{
-			Status: status,
+			Status: DetermineStatus(s.cfg, resp.Msg),
 			Msg:    resp.Msg,
 		}
 	}
@@ -202,59 +256,201 @@ func (s *Submitter) submitBatch(flags []string) {
 		// Форматируем сообщение сервера
 		formattedMsg := s.formatServerMessage(info.Msg)
 
-		if info.Status == "VALID" {
-			validCount++
-			fmt.Printf("%s✅ %s [ACCEPTED]%s\n", colorGreen, flag, colorReset)
-			if formattedMsg != "" {
-				fmt.Printf("%s   %s%s\n", colorGray, formattedMsg, colorReset)
-			}
-		} else if info.Status == "INVALID" {
-			invalidCount++
-			fmt.Printf("%s❌ %s [REJECTED]%s\n", colorRed, flag, colorReset)
-			if formattedMsg != "" {
-				fmt.Printf("%s   %s%s\n", colorGray, formattedMsg, colorReset)
-			}
-		} else if info.Status == "SENT" {
-			queuedCount++
-			fmt.Printf("%s⏳ %s [QUEUED]%s\n", colorYellow, flag, colorReset)
-			if formattedMsg != "" {
-				fmt.Printf("%s   %s%s\n", colorGray, formattedMsg, colorReset)
-			}
+		// Нераспознанное сообщение считаем отправленным, чтобы не слать флаг повторно
+		status := info.Status
+		if status == "UNKNOWN" {
+			slog.Warn("unrecognized checksystem message, add it to [statuses]", "flag", flag, "msg", info.Msg)
+			status = "SENT"
 		}
 
-		if err := s.db.UpdateFlagStatus(flag, info.Status); err != nil {
-			slog.Error("failed to update flag status", "error", err)
+		switch status {
+		case "VALID":
+			validCount++
+			fmt.Printf("%s✅ %s [ACCEPTED]%s\n", colorGreen, flag, colorReset)
+		case "INVALID":
+			invalidCount++
+			fmt.Printf("%s❌ %s [REJECTED]%s\n", colorRed, flag, colorReset)
+		default:
+			queuedCount++
+			fmt.Printf("%s⏳ %s [QUEUED]%s\n", colorYellow, flag, colorReset)
 		}
+		if formattedMsg != "" {
+			fmt.Printf("%s   %s%s\n", colorGray, formattedMsg, colorReset)
+		}
+
+		s.setStatus(flag, status)
 	}
 
 	slog.Info("flags submitted", "total", len(flags), "valid", validCount, "invalid", invalidCount, "queued", queuedCount)
+	return nil, nil
 }
 
-func (s *Submitter) determineStatus(msg string) string {
+// setStatus обновляет статус флага в базе.
+func (s *Submitter) setStatus(flag, status string) {
+	if err := s.db.UpdateFlagStatus(flag, status); err != nil {
+		slog.Error("failed to update flag status", "flag", flag, "status", status, "error", err)
+	}
+}
+
+// SubmitFlags отправляет пакет флагов в checksystem одним запросом, повторяя его
+// при временных сбоях: checksystem недоступен, 429 или 5xx.
+func SubmitFlags(ctx context.Context, client *http.Client, cfg *config.Config, flags []string) ([]FlagResponse, error) {
+	payload, err := json.Marshal(flags)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling flags: %w", err)
+	}
+	url := fmt.Sprintf("http://%s:%d%s", cfg.Submitter.Host, cfg.Submitter.Port, cfg.Submitter.Path)
+
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			if err := sleepContext(ctx, retryDelay(attempt)); err != nil {
+				return nil, err
+			}
+		}
+
+		responses, retryable, err := sendRequest(ctx, client, cfg, url, payload)
+		if err == nil {
+			return responses, nil
+		}
+		if !retryable || attempt >= maxRetries {
+			return nil, err
+		}
+		slog.Warn("flag submission failed, retrying", "retry", attempt+1, "of", maxRetries, "error", err)
+	}
+}
+
+// sendRequest выполняет один запрос. retryable сообщает, имеет ли смысл повторить его.
+func sendRequest(ctx context.Context, client *http.Client, cfg *config.Config, url string, payload []byte) (responses []FlagResponse, retryable bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, cfg.Submitter.Method, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, false, fmt.Errorf("creating request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.Submitter.TokenHeader != "" && cfg.Submitter.Token != "" {
+		req.Header.Set(cfg.Submitter.TokenHeader, cfg.Submitter.Token)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, true, fmt.Errorf("sending request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
+	if err != nil {
+		return nil, true, fmt.Errorf("reading response: %w", err)
+	}
+
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return nil, true, fmt.Errorf("rate limit exceeded (429)")
+	case resp.StatusCode >= 500:
+		return nil, true, fmt.Errorf("checksystem returned status %d", resp.StatusCode)
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		return nil, false, fmt.Errorf("checksystem returned status %d: %s", resp.StatusCode, responseSnippet(body))
+	}
+
+	if err := json.Unmarshal(body, &responses); err != nil {
+		return nil, false, fmt.Errorf("parsing response JSON: %w: %s", err, responseSnippet(body))
+	}
+	return responses, false, nil
+}
+
+// responseSnippet возвращает начало ответа в одну строку для сообщений об ошибках.
+func responseSnippet(body []byte) string {
+	const maxLen = 200
+	snippet := strings.TrimSpace(string(body))
+	if len(snippet) > maxLen {
+		snippet = snippet[:maxLen] + "..."
+	}
+	return strings.ReplaceAll(snippet, "\n", " ")
+}
+
+// retryDelay возвращает паузу перед попыткой attempt (начиная с 1): 2s, 4s, 8s...
+func retryDelay(attempt int) time.Duration {
+	delay := retryBaseDelay * time.Duration(1<<(attempt-1))
+	if delay > retryMaxDelay {
+		return retryMaxDelay
+	}
+	return delay
+}
+
+// sleepContext ждёт d, но прерывается при отмене контекста.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// DetermineStatus определяет статус флага по сообщению checksystem:
+// VALID, INVALID, SENT (в очереди) или UNKNOWN, если сообщение не распознано.
+func DetermineStatus(cfg *config.Config, msg string) string {
 	msgLower := strings.ToLower(msg)
 
 	// Проверяем accepted статусы
-	for _, pattern := range s.cfg.Statuses.Accepted {
-		if strings.Contains(msgLower, strings.ToLower(pattern)) {
+	for _, pattern := range cfg.Statuses.Accepted {
+		if containsPattern(msgLower, strings.ToLower(pattern)) {
 			return "VALID"
 		}
 	}
 
 	// Проверяем rejected статусы
-	for _, pattern := range s.cfg.Statuses.Rejected {
-		if strings.Contains(msgLower, strings.ToLower(pattern)) {
+	for _, pattern := range cfg.Statuses.Rejected {
+		if containsPattern(msgLower, strings.ToLower(pattern)) {
 			return "INVALID"
 		}
 	}
 
 	// Проверяем queued статусы
-	for _, pattern := range s.cfg.Statuses.Queued {
-		if strings.Contains(msgLower, strings.ToLower(pattern)) {
+	for _, pattern := range cfg.Statuses.Queued {
+		if containsPattern(msgLower, strings.ToLower(pattern)) {
 			return "SENT"
 		}
 	}
 
-	return "SENT"
+	return "UNKNOWN"
+}
+
+// containsPattern ищет pattern в msg как подстроку, но не внутри другого слова:
+// шаблон "correct" не должен срабатывать на "incorrect".
+func containsPattern(msg, pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+
+	startIsWord := isWordByte(pattern, 0)
+	endIsWord := isWordByte(pattern, len(pattern)-1)
+
+	for from := 0; from+len(pattern) <= len(msg); {
+		i := strings.Index(msg[from:], pattern)
+		if i < 0 {
+			return false
+		}
+		i += from
+
+		// Перед началом и после конца шаблона не должно быть буквы или цифры,
+		// если сам шаблон начинается или заканчивается ими
+		if (!startIsWord || !isWordByte(msg, i-1)) && (!endIsWord || !isWordByte(msg, i+len(pattern))) {
+			return true
+		}
+		from = i + 1
+	}
+	return false
+}
+
+// isWordByte сообщает, является ли байт s[idx] буквой, цифрой или подчёркиванием.
+func isWordByte(s string, idx int) bool {
+	if idx < 0 || idx >= len(s) {
+		return false
+	}
+	b := s[idx]
+	return b == '_' || ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9')
 }
 
 func (s *Submitter) formatServerMessage(msg string) string {
