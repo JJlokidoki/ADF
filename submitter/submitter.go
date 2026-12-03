@@ -43,6 +43,7 @@ type Submitter struct {
 	flagChan  <-chan string
 	client    *http.Client
 	flushChan chan flushRequest
+	script    string // имя скрипта для строк лога
 }
 
 // flushRequest просит Run немедленно отправить накопленный батч;
@@ -60,6 +61,20 @@ func New(db *database.DB, cfg *config.Config, flagChan <-chan string) *Submitter
 		client:    &http.Client{Timeout: RequestTimeout},
 		flushChan: make(chan flushRequest),
 	}
+}
+
+// WithScript задаёт имя скрипта, которое submitter добавляет в свои строки лога.
+func (s *Submitter) WithScript(name string) *Submitter {
+	s.script = name
+	return s
+}
+
+// log возвращает логгер с именем скрипта, если оно задано.
+func (s *Submitter) log() *slog.Logger {
+	if s.script == "" {
+		return slog.Default()
+	}
+	return slog.Default().With("script", s.script)
 }
 
 func (s *Submitter) batchSize() int {
@@ -214,9 +229,9 @@ func (s *Submitter) submitChunk(ctx context.Context, flags []string) ([]string, 
 		return nil, nil
 	}
 
-	responses, err := SubmitFlags(ctx, s.client, s.cfg, flags)
+	responses, err := submitFlags(ctx, s.client, s.cfg, flags, s.log())
 	if err != nil {
-		slog.Error("failed to submit flags", "error", err, "batch_size", len(flags))
+		s.log().Error("failed to submit flags", "error", err, "batch_size", len(flags))
 		s.markNotSent(flags)
 		return flags, err
 	}
@@ -259,7 +274,7 @@ func (s *Submitter) submitChunk(ctx context.Context, flags []string) ([]string, 
 		// Нераспознанное сообщение считаем отправленным, чтобы не слать флаг повторно
 		status := info.Status
 		if status == "UNKNOWN" {
-			slog.Warn("unrecognized checksystem message, add it to [statuses]", "flag", flag, "msg", info.Msg)
+			s.log().Warn("unrecognized checksystem message, add it to [statuses]", "flag", flag, "msg", info.Msg)
 			status = "SENT"
 		}
 
@@ -281,20 +296,24 @@ func (s *Submitter) submitChunk(ctx context.Context, flags []string) ([]string, 
 		s.setStatus(flag, status)
 	}
 
-	slog.Info("flags submitted", "total", len(flags), "valid", validCount, "invalid", invalidCount, "queued", queuedCount)
+	s.log().Info("flags submitted", "total", len(flags), "valid", validCount, "invalid", invalidCount, "queued", queuedCount)
 	return nil, nil
 }
 
 // setStatus обновляет статус флага в базе.
 func (s *Submitter) setStatus(flag, status string) {
 	if err := s.db.UpdateFlagStatus(flag, status); err != nil {
-		slog.Error("failed to update flag status", "flag", flag, "status", status, "error", err)
+		s.log().Error("failed to update flag status", "flag", flag, "status", status, "error", err)
 	}
 }
 
 // SubmitFlags отправляет пакет флагов в checksystem одним запросом, повторяя его
 // при временных сбоях: checksystem недоступен, 429 или 5xx.
 func SubmitFlags(ctx context.Context, client *http.Client, cfg *config.Config, flags []string) ([]FlagResponse, error) {
+	return submitFlags(ctx, client, cfg, flags, slog.Default())
+}
+
+func submitFlags(ctx context.Context, client *http.Client, cfg *config.Config, flags []string, log *slog.Logger) ([]FlagResponse, error) {
 	payload, err := json.Marshal(flags)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling flags: %w", err)
@@ -315,7 +334,7 @@ func SubmitFlags(ctx context.Context, client *http.Client, cfg *config.Config, f
 		if !retryable || attempt >= maxRetries {
 			return nil, err
 		}
-		slog.Warn("flag submission failed, retrying", "retry", attempt+1, "of", maxRetries, "error", err)
+		log.Warn("flag submission failed, retrying", "retry", attempt+1, "of", maxRetries, "error", err)
 	}
 }
 

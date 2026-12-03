@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,51 +81,50 @@ var runCmd = &cobra.Command{
 	SilenceUsage: true,
 }
 
+// Ошибки во время работы команд не связаны с командной строкой - usage не нужен
 var logsCmd = &cobra.Command{
-	Use:   "logs <script_path>",
-	Short: "Display recent logs for a script",
-	Args:  cobra.ExactArgs(1),
-	RunE:  showLogs,
+	Use:          "logs <script_path>",
+	Short:        "Display recent logs for a script",
+	Args:         cobra.ExactArgs(1),
+	RunE:         showLogs,
+	SilenceUsage: true,
 }
 
 var statsCmd = &cobra.Command{
-	Use:   "stats [script_path]",
-	Short: "Display statistics for a script or list all scripts",
-	Args:  cobra.MaximumNArgs(1),
-	RunE:  showStats,
+	Use:          "stats [script_path]",
+	Short:        "Display statistics for a script or list all scripts",
+	Args:         cobra.MaximumNArgs(1),
+	RunE:         showStats,
+	SilenceUsage: true,
 }
 
 var testCmd = &cobra.Command{
-	Use:   "test <script_path>",
-	Short: "Test exploit script against all targets once",
-	Args:  cobra.ExactArgs(1),
-	RunE:  testExploit,
-}
-
-var shitCmd = &cobra.Command{
-	Use:   "shit <script_path>",
-	Short: "Run noise script without flag extraction or logging",
-	Args:  cobra.ExactArgs(1),
-	RunE:  runNoiseScript,
+	Use:          "test <script_path>",
+	Short:        "Test exploit script against all targets once",
+	Args:         cobra.ExactArgs(1),
+	RunE:         testExploit,
+	SilenceUsage: true,
 }
 
 var serverCmd = &cobra.Command{
-	Use:   "server",
-	Short: "Run the farm server that accepts scripts from remote clients",
-	Args:  cobra.NoArgs,
-	RunE:  runServer,
+	Use:          "server",
+	Short:        "Run the farm server that accepts scripts from remote clients",
+	Args:         cobra.NoArgs,
+	RunE:         runServer,
+	SilenceUsage: true,
 }
 
 var stopCmd = &cobra.Command{
-	Use:   "stop <id|all>",
-	Short: "Stop a script running on the remote farm",
-	Args:  cobra.ExactArgs(1),
-	RunE:  stopRemoteScript,
+	Use:          "stop <id|all>",
+	Short:        "Stop a script running on the remote farm",
+	Args:         cobra.ExactArgs(1),
+	RunE:         stopRemoteScript,
+	SilenceUsage: true,
 }
 
 func init() {
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
-	rootCmd.AddCommand(runCmd, logsCmd, statsCmd, testCmd, shitCmd, serverCmd, stopCmd)
+	rootCmd.AddCommand(runCmd, logsCmd, statsCmd, testCmd, serverCmd, stopCmd)
 
 	runCmd.Flags().BoolVarP(&runRemote, "remote", "r", false, "Upload the script to the remote farm instead of running it here")
 	runCmd.Flags().StringVar(&runServerAddr, "server", "", "Remote farm address (overrides [client] server)")
@@ -141,7 +141,7 @@ func init() {
 
 	logsCmd.Flags().BoolVarP(&logsRemote, "remote", "r", false, "Show the output of a script on the remote farm; the argument is its id")
 	logsCmd.Flags().BoolVarP(&logsFollow, "follow", "f", false, "With -r: keep printing new lines")
-	logsCmd.Flags().IntVar(&logsLines, "lines", 0, "With -r: number of last lines to show, default 50")
+	logsCmd.Flags().IntVar(&logsLines, "lines", 0, "With -r: number of last lines to show, default 50; otherwise number of last runs to show, default 20")
 	logsCmd.Flags().StringVar(&logsServerAddr, "server", "", "Remote farm address (overrides [client] server)")
 	logsCmd.Flags().StringVar(&logsSecret, "secret", "", "Secret of the remote farm (overrides [client] secret)")
 
@@ -210,7 +210,7 @@ func runAttack(cmd *cobra.Command, args []string) error {
 
 	flagChan := make(chan string, 100)
 
-	s := submitter.New(db, cfg, flagChan)
+	s := submitter.New(db, cfg, flagChan).WithScript(filepath.Base(scriptPath))
 	// В конце раунда флаги сразу уходят в checksystem, чтобы их приём учитывался
 	// при оценке эффективности скрипта
 	r := runner.New(db, scriptPath, targets, timeout, cfg.Runner.MaxConcurrentPerScript, roundTime, flagRegex, flagChan, cfg.Runner.AlertRounds).
@@ -227,14 +227,14 @@ func runAttack(cmd *cobra.Command, args []string) error {
 	go func() {
 		defer wg.Done()
 		if err := s.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			slog.Error("submitter error", "error", err)
+			slog.Error("submitter error", "script", scriptPath, "error", err)
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		err := r.Run(ctx)
 		if err != nil && !errors.Is(err, context.Canceled) {
-			slog.Error("runner error", "error", err)
+			slog.Error("runner error", "script", scriptPath, "error", err)
 		}
 		runnerErr <- err
 	}()
@@ -276,16 +276,18 @@ func runAttack(cmd *cobra.Command, args []string) error {
 	return stoppedBy
 }
 
-// printStoppedBanner громко сообщает об остановке скрипта, переставшего приносить флаги.
+// printStoppedBanner громко сообщает об остановке скрипта: контроль эффективности
+// отключил все цели.
 func printStoppedBanner(scriptPath string, err *runner.IneffectiveError) {
-	slog.Error("script stopped", "script", scriptPath, "rounds_without_flags", err.Rounds)
+	slog.Error("script stopped", "script", scriptPath, "target", err.Target, "rounds_without_flags", err.Rounds)
 	fmt.Fprintf(os.Stderr, "\033[31m"+
 		"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n"+
 		"!! СКРИПТ ОСТАНОВЛЕН: %s\n"+
-		"!! Не принято ни одного нового флага за %d %s подряд\n"+
+		"!! Контроль эффективности отключил все цели; последняя - %s:\n"+
+		"!! не принято ни одного нового флага за %d %s подряд\n"+
 		"!! Эксплоит не работает или цели запатчены - исправьте и запустите заново\n"+
 		"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\033[0m\n",
-		scriptPath, err.Rounds, roundsWord(err.Rounds))
+		scriptPath, err.Target, err.Rounds, roundsWord(err.Rounds))
 }
 
 // roundsWord возвращает слово "раунд" в форме, согласующейся с числом n.
@@ -484,24 +486,48 @@ func printRemoteScripts(address string, scripts []server.Script) {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tNAME\tCLIENT\tSTATUS\tROUND\tNO FLAGS\tFLAGS\tVALID\tUPTIME")
-	fmt.Fprintln(w, "--\t----\t------\t------\t-----\t--------\t-----\t-----\t------")
+	fmt.Fprintln(w, "ID\tNAME\tCLIENT\tSTATUS\tROUND\tTARGETS\tNO FLAGS\tVALID\tREJ\tQUEUED\tLAST VALID\tUPTIME")
+	fmt.Fprintln(w, "--\t----\t------\t------\t-----\t-------\t--------\t-----\t---\t------\t----------\t------")
 	for _, sc := range scripts {
 		// Порог контроля эффективности выключен
 		noFlags := "off"
 		if sc.AlertAfter > 0 {
 			noFlags = fmt.Sprintf("%d/%d", sc.RoundsWithoutFlags, sc.AlertAfter)
 		}
+		// Активных целей из числа заданных: остальные отключены контролем эффективности
+		targets := "-"
+		if sc.Targets > 0 {
+			targets = fmt.Sprintf("%d/%d", sc.ActiveTargets, sc.Targets)
+		}
 
 		uptime := "-"
 		if sc.Status == server.StatusRunning || sc.Status == server.StatusStopping {
-			uptime = time.Since(sc.StartedAt).Round(time.Second).String()
+			uptime = agoString(time.Since(sc.StartedAt))
+		}
+		// Время последнего принятого флага важнее его абсолютного значения:
+		// растёт - эксплоит работает
+		lastValid := "-"
+		if sc.LastValidFlagAt != nil {
+			lastValid = agoString(time.Since(*sc.LastValidFlagAt))
 		}
 
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%d\t%d\t%s\n",
-			sc.ID, sc.Name, sc.Client, sc.Status, sc.Round, noFlags, sc.Flags.Total, sc.Flags.Valid, uptime)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%d\t%s\t%s\n",
+			sc.ID, sc.Name, sc.Client, sc.Status, sc.Round, targets, noFlags,
+			sc.Flags.Valid, sc.Flags.Invalid, sc.Flags.Sent, lastValid, uptime)
 	}
 	w.Flush()
+}
+
+// agoString возвращает прошедшее время короткой строкой: 45s, 12m, 3h12m.
+func agoString(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	default:
+		return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+	}
 }
 
 // showRemoteLogs показывает вывод скрипта на удалённой ферме; с follow следит за ним.
@@ -586,7 +612,12 @@ func showLogs(cmd *cobra.Command, args []string) error {
 	}
 	defer db.Close()
 
-	runs, err := db.GetRecentLogs(scriptPath, 20)
+	// Без ограничения farm logs показывает последние 20 запусков
+	limit := 20
+	if logsLines > 0 {
+		limit = logsLines
+	}
+	runs, err := db.GetRecentLogs(scriptPath, limit)
 	if err != nil {
 		return fmt.Errorf("getting logs: %w", err)
 	}
@@ -643,11 +674,11 @@ func showStats(cmd *cobra.Command, args []string) error {
 	}
 
 	firstRun, err := db.GetFirstRunTime(scriptPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		fmt.Println("No runs found for this script")
+		return nil
+	}
 	if err != nil {
-		if err.Error() == "sql: no rows in result set" {
-			fmt.Println("No runs found for this script")
-			return nil
-		}
 		return fmt.Errorf("getting first run time: %w", err)
 	}
 
@@ -673,18 +704,18 @@ func showStats(cmd *cobra.Command, args []string) error {
 		fmt.Println("Last valid flag: never")
 	}
 
-	ipStats, err := db.GetPerIPStats(scriptPath)
+	targetStats, err := db.GetPerTargetStats(scriptPath)
 	if err != nil {
-		return fmt.Errorf("getting per-IP stats: %w", err)
+		return fmt.Errorf("getting per-target stats: %w", err)
 	}
 
-	if len(ipStats) > 0 {
-		fmt.Println("\n=== Per-IP Statistics ===")
+	if len(targetStats) > 0 {
+		fmt.Println("\n=== Per-Target Statistics ===")
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "IP Address\tTotal Flags\tValid Flags")
-		fmt.Fprintln(w, "----------\t-----------\t-----------")
-		for _, s := range ipStats {
-			fmt.Fprintf(w, "%s\t%d\t%d\n", s.IP, s.TotalFlags, s.ValidFlags)
+		fmt.Fprintln(w, "Target\tRuns\tCrashed\tTimeout\tFlags\tValid")
+		fmt.Fprintln(w, "------\t----\t-------\t-------\t-----\t-----")
+		for _, s := range targetStats {
+			fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\n", s.Target, s.Runs, s.Crashed, s.TimedOut, s.TotalFlags, s.ValidFlags)
 		}
 		w.Flush()
 	}
@@ -904,117 +935,4 @@ func runTestScript(ctx context.Context, scriptPath, targetIP string, flagRegex *
 	}
 
 	return output, flags, stdout.LinesNoFlags(), 0, nil
-}
-
-func runNoiseScript(cmd *cobra.Command, args []string) error {
-	scriptPath := args[0]
-
-	// Проверяем существование файла
-	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
-		return fmt.Errorf("script file not found: %s", scriptPath)
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		return fmt.Errorf("loading config: %w", err)
-	}
-
-	targets, err := cfg.ParseTargets()
-	if err != nil {
-		return fmt.Errorf("parsing targets: %w", err)
-	}
-
-	timeout, err := time.ParseDuration(cfg.Runner.ScriptTimeout)
-	if err != nil {
-		return fmt.Errorf("parsing timeout: %w", err)
-	}
-
-	roundTime := time.Duration(cfg.Submitter.RoundTime) * time.Second
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		slog.Info("shutting down...")
-		cancel()
-	}()
-
-	slog.Info("noise script started", "script", scriptPath, "targets", len(targets))
-
-	sem := make(chan struct{}, cfg.Runner.MaxConcurrentPerScript)
-	roundNum := 0
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
-
-		roundNum++
-		roundStart := time.Now()
-		slog.Info("\033[31m==========THIS IS SHIT SCRIPT==========\033[0m")
-		slog.Info("starting round", "round", roundNum, "targets", len(targets))
-
-		done := make(chan struct{})
-		var activeJobs int
-
-		for _, target := range targets {
-			select {
-			case <-ctx.Done():
-				return nil
-			case sem <- struct{}{}:
-			}
-
-			activeJobs++
-			go func(targetIP string) {
-				defer func() {
-					<-sem
-					done <- struct{}{}
-				}()
-				executeNoiseScript(ctx, scriptPath, targetIP, timeout)
-			}(target)
-		}
-
-		for i := 0; i < activeJobs; i++ {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return nil
-			}
-		}
-
-		elapsed := time.Since(roundStart)
-		slog.Info("round completed", "round", roundNum, "duration", elapsed.Round(time.Second))
-
-		if roundTime > 0 {
-			waitTime := roundTime - elapsed
-			if waitTime > 0 {
-				select {
-				case <-time.After(waitTime):
-				case <-ctx.Done():
-					return nil
-				}
-			}
-		}
-	}
-}
-
-func executeNoiseScript(ctx context.Context, scriptPath, targetIP string, timeout time.Duration) {
-	scriptCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var stderrBuf bytes.Buffer
-	cmd := runner.BuildCommand(scriptCtx, scriptPath, targetIP)
-	cmd.Stderr = &stderrBuf
-
-	if err := cmd.Run(); err != nil {
-		stderr := strings.TrimSpace(stderrBuf.String())
-		if stderr != "" {
-			slog.Error("script error", "target", targetIP, "stderr", stderr)
-		}
-	}
 }

@@ -19,7 +19,7 @@ import (
 
 // fakeRounds имитирует раунды фермы: пишет статус и строку вывода каждый тик.
 const fakeRounds = `for i in $(seq 1 400); do
-  echo "{\"round\":$i,\"targets\":3,\"rounds_without_flags\":0,\"alert_after\":5,\"stop_after\":8,\"updated_at\":\"2026-01-01T00:00:00Z\"}" > "$status"
+  echo "{\"round\":$i,\"targets\":3,\"active_targets\":3,\"rounds_without_flags\":0,\"alert_after\":5,\"stop_after\":8,\"updated_at\":\"2026-01-01T00:00:00Z\"}" > "$status"
   echo "starting round round=$i"
   sleep 0.05
 done
@@ -112,7 +112,7 @@ func TestClientRoundTrip(t *testing.T) {
 			t.Fatalf("Get() error = %v", err)
 		}
 		if got.Round >= 1 {
-			if got.Targets != 3 || got.AlertAfter != 5 {
+			if got.Targets != 3 || got.ActiveTargets != 3 || got.AlertAfter != 5 {
 				t.Errorf("Get() = %+v, want targets and alert threshold", got)
 			}
 			break

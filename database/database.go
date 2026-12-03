@@ -139,10 +139,11 @@ func (db *DB) AddFlag(flagText, sourceScript, targetIP string) (bool, error) {
 		return false, nil
 	}
 
-	// Флаг уже существует - инкрементируем счетчик дубликатов
+	// Флаг уже существует - инкрементируем счетчик дубликатов. Время статуса не трогаем:
+	// по нему farm stats показывает, когда флаг был принят, а не когда повторно найден
 	_, err = db.Exec(
-		"UPDATE flags SET duplicate_count = duplicate_count + 1, updated_at = ? WHERE flag_text = ?",
-		now, flagText,
+		"UPDATE flags SET duplicate_count = duplicate_count + 1 WHERE flag_text = ?",
+		flagText,
 	)
 	return true, err
 }
@@ -181,14 +182,28 @@ func (db *DB) GetFlagsWithStatus(scriptPath string, statuses ...string) ([]strin
 	return flags, rows.Err()
 }
 
-// CountValidFlags возвращает, сколько флагов скрипта принято checksystem.
-func (db *DB) CountValidFlags(scriptPath string) (int, error) {
-	var count int
-	err := db.QueryRow(
-		"SELECT COUNT(*) FROM flags WHERE source_script = ? AND status = 'VALID'",
+// CountValidFlagsPerTarget возвращает, сколько флагов скрипта принято checksystem,
+// в разрезе целей, на которых они найдены. Цели без принятых флагов в карту не попадают.
+func (db *DB) CountValidFlagsPerTarget(scriptPath string) (map[string]int, error) {
+	rows, err := db.Query(
+		"SELECT target_ip, COUNT(*) FROM flags WHERE source_script = ? AND status = 'VALID' GROUP BY target_ip",
 		scriptPath,
-	).Scan(&count)
-	return count, err
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int)
+	for rows.Next() {
+		var target string
+		var count int
+		if err := rows.Scan(&target, &count); err != nil {
+			return nil, err
+		}
+		counts[target] = count
+	}
+	return counts, rows.Err()
 }
 
 func (db *DB) UpdateFlagStatus(flagText, status string) error {
@@ -312,29 +327,51 @@ func (db *DB) GetFlagStats(scriptPath string) (FlagStats, error) {
 	return stats, rows.Err()
 }
 
-type IPStats struct {
-	IP         string
+// TargetStats - запуски и флаги скрипта по одной цели. Цели без флагов тоже
+// попадают в статистику: по Crashed и TimedOut видно, где эксплоит не сработал.
+type TargetStats struct {
+	Target     string
+	Runs       int
+	Crashed    int
+	TimedOut   int
 	TotalFlags int
 	ValidFlags int
 }
 
-func (db *DB) GetPerIPStats(scriptPath string) ([]IPStats, error) {
+func (db *DB) GetPerTargetStats(scriptPath string) ([]TargetStats, error) {
+	// Запуски и флаги считаются по отдельности: их прямое соединение умножило бы
+	// число запусков на число флагов цели
 	rows, err := db.Query(`
-		SELECT target_ip, COUNT(*) as total, SUM(CASE WHEN status = 'VALID' THEN 1 ELSE 0 END) as valid
-		FROM flags
-		WHERE source_script = ?
-		GROUP BY target_ip
-		ORDER BY valid DESC, total DESC
-	`, scriptPath)
+		SELECT r.target_ip, r.runs, r.crashed, r.timed_out,
+		       COALESCE(f.total, 0), COALESCE(f.valid, 0)
+		FROM (
+			SELECT target_ip,
+			       COUNT(*) AS runs,
+			       SUM(CASE WHEN exit_status = 'CRASHED' THEN 1 ELSE 0 END) AS crashed,
+			       SUM(CASE WHEN exit_status = 'TIMEOUT' THEN 1 ELSE 0 END) AS timed_out
+			FROM script_runs
+			WHERE script_path = ?
+			GROUP BY target_ip
+		) r
+		LEFT JOIN (
+			SELECT target_ip,
+			       COUNT(*) AS total,
+			       SUM(CASE WHEN status = 'VALID' THEN 1 ELSE 0 END) AS valid
+			FROM flags
+			WHERE source_script = ?
+			GROUP BY target_ip
+		) f ON f.target_ip = r.target_ip
+		ORDER BY COALESCE(f.valid, 0) DESC, COALESCE(f.total, 0) DESC, r.target_ip
+	`, scriptPath, scriptPath)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var stats []IPStats
+	var stats []TargetStats
 	for rows.Next() {
-		var s IPStats
-		if err := rows.Scan(&s.IP, &s.TotalFlags, &s.ValidFlags); err != nil {
+		var s TargetStats
+		if err := rows.Scan(&s.Target, &s.Runs, &s.Crashed, &s.TimedOut, &s.TotalFlags, &s.ValidFlags); err != nil {
 			return nil, err
 		}
 		stats = append(stats, s)
@@ -343,9 +380,11 @@ func (db *DB) GetPerIPStats(scriptPath string) ([]IPStats, error) {
 	return stats, rows.Err()
 }
 
+// GetFirstRunTime возвращает время первого запуска скрипта или sql.ErrNoRows,
+// если скрипт ещё не запускался.
 func (db *DB) GetFirstRunTime(scriptPath string) (time.Time, error) {
 	var t time.Time
-	var timeStr string
+	var timeStr sql.NullString
 	err := db.QueryRow(
 		"SELECT MIN(started_at) FROM script_runs WHERE script_path = ?",
 		scriptPath,
@@ -353,8 +392,12 @@ func (db *DB) GetFirstRunTime(scriptPath string) (time.Time, error) {
 	if err != nil {
 		return t, err
 	}
-	timeStr = strings.Replace(timeStr, " ", "T", 1)
-	t, err = time.Parse(time.RFC3339Nano, timeStr)
+	// MIN без строк возвращает NULL, а не отсутствие строки
+	if !timeStr.Valid {
+		return t, sql.ErrNoRows
+	}
+	fixedTimeStr := strings.Replace(timeStr.String, " ", "T", 1)
+	t, err = time.Parse(time.RFC3339Nano, fixedTimeStr)
 	return t, err
 }
 

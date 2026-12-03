@@ -28,18 +28,21 @@ const SecretHeader = "X-Farm-Secret"
 
 // Script - состояние скрипта, которое сервер отдаёт клиентам.
 type Script struct {
-	ID                 string             `json:"id"`
-	Name               string             `json:"name"`
-	Client             string             `json:"client"`
-	Status             string             `json:"status"`
-	StartedAt          time.Time          `json:"started_at"`
-	Round              int                `json:"round"`
-	RoundsWithoutFlags int                `json:"rounds_without_flags"`
-	AlertAfter         int                `json:"alert_after"`
-	StopAfter          int                `json:"stop_after"`
-	Targets            int                `json:"targets"`
-	Flags              database.FlagStats `json:"flags"`
-	LastValidFlagAt    *time.Time         `json:"last_valid_flag_at,omitempty"`
+	ID                 string    `json:"id"`
+	Name               string    `json:"name"`
+	Client             string    `json:"client"`
+	Status             string    `json:"status"`
+	StartedAt          time.Time `json:"started_at"`
+	Round              int       `json:"round"`
+	Targets            int       `json:"targets"`
+	ActiveTargets      int       `json:"active_targets"`
+	RoundsWithoutFlags int       `json:"rounds_without_flags"`
+	// StoppedTargets - цели, которые отключил контроль эффективности
+	StoppedTargets  []string           `json:"stopped_targets,omitempty"`
+	AlertAfter      int                `json:"alert_after"`
+	StopAfter       int                `json:"stop_after"`
+	Flags           database.FlagStats `json:"flags"`
+	LastValidFlagAt *time.Time         `json:"last_valid_flag_at,omitempty"`
 }
 
 // Server - HTTP API фермы для удалённых клиентов. Все запросы, кроме /healthz,
@@ -200,10 +203,12 @@ func (s *Server) build(info Info) Script {
 		Status:             info.Status,
 		StartedAt:          info.StartedAt,
 		Round:              info.Round.Round,
+		Targets:            info.Round.Targets,
+		ActiveTargets:      info.Round.ActiveTargets,
 		RoundsWithoutFlags: info.Round.RoundsWithoutFlags,
+		StoppedTargets:     info.Round.StoppedTargets,
 		AlertAfter:         info.Round.AlertAfter,
 		StopAfter:          info.Round.StopAfter,
-		Targets:            info.Round.Targets,
 	}
 
 	stats, err := s.db.GetFlagStats(info.Path)

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -31,13 +32,15 @@ const flushRetries = 3
 // ErrIneffective показывает, что скрипт остановлен, потому что перестал приносить флаги.
 var ErrIneffective = errors.New("script is not effective")
 
-// IneffectiveError сообщает, что checksystem не принимал новые флаги скрипта Rounds раундов подряд.
+// IneffectiveError сообщает, что контроль эффективности отключил все цели скрипта:
+// последней была Target, за Rounds раундов подряд без принятых флагов.
 type IneffectiveError struct {
 	Rounds int
+	Target string
 }
 
 func (e *IneffectiveError) Error() string {
-	return fmt.Sprintf("no new flags accepted for %d rounds in a row", e.Rounds)
+	return fmt.Sprintf("all targets stopped, last %s after %d rounds without accepted flags", e.Target, e.Rounds)
 }
 
 func (e *IneffectiveError) Unwrap() error {
@@ -61,9 +64,22 @@ type Runner struct {
 	// roundStatus получает состояние скрипта после каждого раунда
 	roundStatus func(RoundStatus)
 
-	// Счётчики эффективности живут только в рамках одного запуска Run
-	validCount         int // сколько флагов скрипта было принято на прошлой проверке
-	roundsWithoutFlags int // раундов подряд без принятых флагов
+	// Состояние контроля эффективности живёт только в рамках одного запуска Run
+	targets        map[string]*targetState // по каждой цели конфига
+	stoppedTargets []string                // отключённые цели в порядке отключения
+}
+
+// targetState - счётчик эффективности одной цели.
+type targetState struct {
+	stopped            bool
+	validCount         int // сколько флагов цели было принято на прошлой проверке
+	roundsWithoutFlags int // раундов подряд без принятых флагов цели
+}
+
+// log возвращает логгер запуска: каждая строка называет скрипт, чтобы вывод
+// нескольких ферм можно было различить в одном журнале.
+func (r *Runner) log() *slog.Logger {
+	return slog.Default().With("script", filepath.Base(r.scriptPath))
 }
 
 func New(db *database.DB, scriptPath string, ips []string, timeout time.Duration, maxConcurrent int, roundTime time.Duration, flagRegex *regexp.Regexp, flagChan chan<- string, alertRounds int) *Runner {
@@ -98,9 +114,14 @@ func (r *Runner) WithRoundStatus(report func(RoundStatus)) *Runner {
 
 // RoundStatus описывает состояние скрипта после очередного раунда.
 type RoundStatus struct {
-	Round              int       `json:"round"`
-	Targets            int       `json:"targets"`
+	Round         int `json:"round"`
+	Targets       int `json:"targets"`
+	ActiveTargets int `json:"active_targets"`
+	// RoundsWithoutFlags - худшая серия бесполезных раундов среди активных целей;
+	// когда активных целей не остаётся - порог остановки, по нему надзиратель
+	// узнаёт остановленный скрипт после перезапуска сервера
 	RoundsWithoutFlags int       `json:"rounds_without_flags"`
+	StoppedTargets     []string  `json:"stopped_targets,omitempty"`
 	AlertAfter         int       `json:"alert_after"`
 	StopAfter          int       `json:"stop_after"`
 	UpdatedAt          time.Time `json:"updated_at"`
@@ -113,14 +134,55 @@ func (r *Runner) reportStatus(round int) {
 	r.roundStatus(RoundStatus{
 		Round:              round,
 		Targets:            len(r.ips),
-		RoundsWithoutFlags: r.roundsWithoutFlags,
+		ActiveTargets:      len(r.ips) - len(r.stoppedTargets),
+		RoundsWithoutFlags: r.worstStreak(),
+		StoppedTargets:     append([]string(nil), r.stoppedTargets...),
 		AlertAfter:         r.alertRounds,
 		StopAfter:          r.stopRounds,
 		UpdatedAt:          time.Now(),
 	})
 }
 
-// stopRoundsFor вычисляет, после скольких раундов без флагов скрипт останавливается:
+// worstStreak возвращает самую длинную серию бесполезных раундов среди активных
+// целей; когда все цели отключены - порог остановки.
+func (r *Runner) worstStreak() int {
+	worst, active := 0, false
+	for _, st := range r.targets {
+		if st.stopped {
+			continue
+		}
+		active = true
+		if st.roundsWithoutFlags > worst {
+			worst = st.roundsWithoutFlags
+		}
+	}
+	if !active {
+		return r.stopRounds
+	}
+	return worst
+}
+
+// resetTargets включает все цели конфига и обнуляет их счётчики.
+func (r *Runner) resetTargets() {
+	r.targets = make(map[string]*targetState, len(r.ips))
+	for _, ip := range r.ips {
+		r.targets[ip] = &targetState{}
+	}
+	r.stoppedTargets = nil
+}
+
+// activeTargets возвращает в порядке конфига цели, против которых скрипт ещё запускается.
+func (r *Runner) activeTargets() []string {
+	var active []string
+	for _, ip := range r.ips {
+		if st := r.targets[ip]; st != nil && !st.stopped {
+			active = append(active, ip)
+		}
+	}
+	return active
+}
+
+// stopRoundsFor вычисляет, после скольких раундов без флагов цель отключается:
 // в полтора раза больше порога предупреждения, с округлением вверх (5 → 8).
 func stopRoundsFor(alertRounds int) int {
 	return (alertRounds*3 + 1) / 2
@@ -145,14 +207,18 @@ func BuildCommand(ctx context.Context, scriptPath, targetIP string) *exec.Cmd {
 func (r *Runner) Run(ctx context.Context) error {
 	sem := make(chan struct{}, r.maxConcurrent)
 	roundNum := 0
+	log := r.log()
 
-	// Счётчик бесполезных раундов не переносится из прошлых запусков
-	r.roundsWithoutFlags = 0
+	// Состояние контроля не переносится из прошлых запусков: каждый запуск снова
+	// атакует все цели
+	r.resetTargets()
 	if r.alertRounds > 0 {
-		if count, err := r.db.CountValidFlags(r.scriptPath); err != nil {
-			slog.Error("failed to count accepted flags", "error", err)
-		} else {
-			r.validCount = count
+		counts, err := r.db.CountValidFlagsPerTarget(r.scriptPath)
+		if err != nil {
+			log.Error("failed to count accepted flags", "error", err)
+		}
+		for target, st := range r.targets {
+			st.validCount = counts[target]
 		}
 	}
 
@@ -165,19 +231,20 @@ func (r *Runner) Run(ctx context.Context) error {
 
 		roundNum++
 		roundStart := time.Now()
-		slog.Info("starting round", "round", roundNum, "targets", len(r.ips))
+		targets := r.activeTargets()
+		log.Info("starting round", "round", roundNum, "targets", len(targets))
 
 		if err := r.resendUnsentFlags(ctx, roundNum == 1); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			slog.Error("failed to resend unsent flags", "error", err)
+			log.Error("failed to resend unsent flags", "error", err)
 		}
 
 		done := make(chan struct{})
 		var activeJobs int
 
-		for _, ip := range r.ips {
+		for _, ip := range targets {
 			select {
 			case <-ctx.Done():
 				r.waitJobs(done, activeJobs)
@@ -192,7 +259,7 @@ func (r *Runner) Run(ctx context.Context) error {
 					done <- struct{}{}
 				}()
 				if err := r.executeScript(ctx, targetIP); err != nil {
-					slog.Error("script execution failed", "ip", targetIP, "error", err)
+					log.Error("script execution failed", "target", targetIP, "error", err)
 				}
 			}(ip)
 		}
@@ -211,9 +278,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 
 		elapsed := time.Since(roundStart)
-		slog.Info("round completed", "round", roundNum, "duration", elapsed.Round(time.Second))
+		log.Info("round completed", "round", roundNum, "duration", elapsed.Round(time.Second))
 
-		stopErr := r.checkEffectiveness()
+		stopErr := r.checkTargets()
 		r.reportStatus(roundNum)
 		if stopErr != nil {
 			return stopErr
@@ -222,7 +289,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		if r.roundTime > 0 {
 			waitTime := r.roundTime - elapsed
 			if waitTime > 0 {
-				slog.Info("waiting for next round", "wait_time", waitTime.Round(time.Second))
+				log.Info("waiting for next round", "wait_time", waitTime.Round(time.Second))
 				select {
 				case <-time.After(waitTime):
 				case <-ctx.Done():
@@ -247,6 +314,7 @@ func (r *Runner) flushRound(ctx context.Context) error {
 	if r.roundFlush == nil || r.alertRounds <= 0 {
 		return nil
 	}
+	log := r.log()
 
 	for attempt := 0; ; attempt++ {
 		flushCtx, cancel := context.WithTimeout(ctx, flushWait)
@@ -260,51 +328,69 @@ func (r *Runner) flushRound(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if attempt >= flushRetries {
-			slog.Warn("checksystem did not answer, flags of the round count as not accepted", "attempts", attempt+1, "error", err)
+			log.Warn("checksystem did not answer, flags of the round count as not accepted", "attempts", attempt+1, "error", err)
 			return nil
 		}
-		slog.Warn("checksystem did not answer in time, sending the flags of the round again", "retry", attempt+1, "of", flushRetries, "error", err)
+		log.Warn("checksystem did not answer in time, sending the flags of the round again", "retry", attempt+1, "of", flushRetries, "error", err)
 	}
 }
 
-// checkEffectiveness следит, чтобы скрипт продолжал приносить принятые флаги.
-// Раунд бесполезен, если checksystem не принял за него ни одного нового флага:
-// дубликаты, отклонённые и не отправленные флаги приравниваются к их отсутствию.
-// После alertRounds бесполезных раундов подряд предупреждает, после stopRounds -
-// требует остановки, возвращая IneffectiveError.
-func (r *Runner) checkEffectiveness() error {
+// checkTargets следит за эффективностью скрипта по каждой цели отдельно. Раунд
+// бесполезен для цели, если checksystem не принял за него ни одного нового флага
+// этой цели: дубликаты, отклонённые и не отправленные флаги приравниваются к их
+// отсутствию. После alertRounds бесполезных раундов подряд цель получает
+// предупреждение, после stopRounds - отключается: скрипт против неё больше не
+// запускается. Когда отключены все цели, требует остановки, возвращая IneffectiveError.
+func (r *Runner) checkTargets() error {
 	if r.alertRounds <= 0 {
 		return nil
 	}
+	log := r.log()
 
-	accepted, err := r.db.CountValidFlags(r.scriptPath)
+	counts, err := r.db.CountValidFlagsPerTarget(r.scriptPath)
 	if err != nil {
-		slog.Error("failed to count accepted flags", "error", err)
-		return nil
-	}
-	acceptedSinceCheck := accepted - r.validCount
-	r.validCount = accepted
-
-	if acceptedSinceCheck > 0 {
-		r.roundsWithoutFlags = 0
+		log.Error("failed to count accepted flags", "error", err)
 		return nil
 	}
 
-	r.roundsWithoutFlags++
+	var lastStopped string
+	for _, target := range r.ips {
+		st := r.targets[target]
+		if st.stopped {
+			continue
+		}
 
-	// Начисление видно в логе: за раунд оно происходит один раз, уже после всех
-	// попыток отправки
-	slog.Info("no flags accepted in the round", "rounds_in_a_row", r.roundsWithoutFlags, "alert_after", r.alertRounds)
+		if counts[target] > st.validCount {
+			st.validCount = counts[target]
+			st.roundsWithoutFlags = 0
+			continue
+		}
+		st.validCount = counts[target]
+		st.roundsWithoutFlags++
 
-	switch {
-	case r.roundsWithoutFlags >= r.stopRounds:
-		return &IneffectiveError{Rounds: r.roundsWithoutFlags}
-	case r.roundsWithoutFlags >= r.alertRounds:
-		slog.Warn("script brings no accepted flags", "script", r.scriptPath, "rounds", r.roundsWithoutFlags, "stop_after", r.stopRounds)
-		fmt.Fprintf(os.Stderr, "\033[33m⚠️  [ALERT] %s: no new flags accepted for %d rounds in a row, the script will be stopped after %d\033[0m\n",
-			r.scriptPath, r.roundsWithoutFlags, r.stopRounds)
+		// Начисление видно в логе: за раунд оно происходит один раз, уже после всех
+		// попыток отправки
+		log.Info("no flags accepted in the round", "target", target, "rounds_in_a_row", st.roundsWithoutFlags, "alert_after", r.alertRounds)
+
+		switch {
+		case st.roundsWithoutFlags >= r.stopRounds:
+			st.stopped = true
+			r.stoppedTargets = append(r.stoppedTargets, target)
+			lastStopped = target
+			left := len(r.ips) - len(r.stoppedTargets)
+			log.Warn("target stopped by the effectiveness control", "target", target, "rounds_in_a_row", st.roundsWithoutFlags, "active_targets", left)
+			fmt.Fprintf(os.Stderr, "\033[31m🛑 [STOPPED] %s — target %s: no new flags accepted for %d rounds in a row; the script no longer runs against it (%d of %d targets left)\033[0m\n",
+				filepath.Base(r.scriptPath), target, st.roundsWithoutFlags, left, len(r.ips))
+		case st.roundsWithoutFlags >= r.alertRounds:
+			log.Warn("target brings no accepted flags", "target", target, "rounds_in_a_row", st.roundsWithoutFlags, "stop_after", r.stopRounds)
+			fmt.Fprintf(os.Stderr, "\033[33m⚠️  [ALERT] %s — target %s: no new flags accepted for %d rounds in a row, the script will stop against it after %d\033[0m\n",
+				filepath.Base(r.scriptPath), target, st.roundsWithoutFlags, r.stopRounds)
+		}
 	}
 
+	if len(r.stoppedTargets) == len(r.ips) {
+		return &IneffectiveError{Rounds: r.stopRounds, Target: lastStopped}
+	}
 	return nil
 }
 
@@ -330,7 +416,7 @@ func (r *Runner) resendUnsentFlags(ctx context.Context, firstRound bool) error {
 		return nil
 	}
 
-	slog.Warn("retrying unsent flags", "count", len(flags))
+	r.log().Warn("retrying unsent flags", "count", len(flags))
 	for _, flag := range flags {
 		select {
 		case r.flagChan <- flag:
@@ -346,20 +432,21 @@ func (r *Runner) executeScript(ctx context.Context, targetIP string) error {
 	defer cancel()
 
 	deferred := 0
+	log := r.log()
 	stdout := NewOutputScanner(r.flagRegex, func(line string, flags []string) {
 		if len(flags) == 0 {
-			slog.Warn("no flag found in output", "ip", targetIP, "line", line)
+			log.Warn("no flag found in output", "target", targetIP, "line", line)
 			return
 		}
 
 		for _, flag := range flags {
 			isDuplicate, err := r.db.AddFlag(flag, r.scriptPath, targetIP)
 			if err != nil {
-				slog.Error("failed to add flag", "ip", targetIP, "error", err)
+				log.Error("failed to add flag", "target", targetIP, "error", err)
 				continue
 			}
 			if isDuplicate {
-				slog.Info("duplicate flag found", "ip", targetIP, "flag", flag)
+				log.Info("duplicate flag found", "target", targetIP, "flag", flag)
 				continue
 			}
 
@@ -384,13 +471,13 @@ func (r *Runner) executeScript(ctx context.Context, targetIP string) error {
 
 	runID, err := r.db.CreateScriptRun(r.scriptPath, targetIP, cmd.Process.Pid)
 	if err != nil {
-		slog.Error("failed to create script run", "error", err)
+		log.Error("failed to create script run", "error", err)
 	}
 
 	err = cmd.Wait()
 	stdout.Flush()
 	if deferred > 0 {
-		slog.Warn("flag queue is full, flags will be sent in the next round", "ip", targetIP, "count", deferred)
+		log.Warn("flag queue is full, flags will be sent in the next round", "target", targetIP, "count", deferred)
 	}
 
 	exitStatus := "COMPLETED"
@@ -414,7 +501,7 @@ func (r *Runner) executeScript(ctx context.Context, targetIP string) error {
 	// Выводим вывод в консоль если скрипт упал сам: остановленный по таймауту
 	// или при завершении фермы скрипт ошибкой не считается
 	if exitCode != 0 && scriptCtx.Err() == nil {
-		fmt.Printf("\033[31m[ERROR] Script exited with code %d for target %s\033[0m\n", exitCode, targetIP)
+		fmt.Printf("\033[31m[ERROR] %s: script exited with code %d for target %s\033[0m\n", filepath.Base(r.scriptPath), exitCode, targetIP)
 		if output != "" {
 			fmt.Printf("=== Output ===\n\033[31m%s\n\033[0m", output)
 		}
@@ -422,7 +509,7 @@ func (r *Runner) executeScript(ctx context.Context, targetIP string) error {
 
 	if runID > 0 {
 		if err := r.db.FinishScriptRun(runID, exitStatus, output, stdout.LinesNoFlags()); err != nil {
-			slog.Error("failed to finish script run", "error", err)
+			log.Error("failed to finish script run", "error", err)
 		}
 	}
 

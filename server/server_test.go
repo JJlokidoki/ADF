@@ -41,14 +41,14 @@ func fakeFarm(t *testing.T, body string) string {
 
 // fakeRounds имитирует раунды фермы: пишет статус и строку вывода каждый тик.
 const fakeRounds = `for i in $(seq 1 400); do
-  echo "{\"round\":$i,\"targets\":3,\"rounds_without_flags\":0,\"alert_after\":5,\"stop_after\":8,\"updated_at\":\"2026-01-01T00:00:00Z\"}" > "$status"
+  echo "{\"round\":$i,\"targets\":3,\"active_targets\":3,\"rounds_without_flags\":0,\"alert_after\":5,\"stop_after\":8,\"updated_at\":\"2026-01-01T00:00:00Z\"}" > "$status"
   echo "starting round round=$i"
   sleep 0.05
 done
 `
 
 // fakeIneffective имитирует остановку неэффективного скрипта: код возврата 3.
-const fakeIneffective = `echo '{"round":8,"targets":3,"rounds_without_flags":8,"alert_after":5,"stop_after":8,"updated_at":"2026-01-01T00:00:00Z"}' > "$status"
+const fakeIneffective = `echo '{"round":8,"targets":3,"active_targets":0,"rounds_without_flags":8,"stopped_targets":["10.0.0.1","10.0.0.2","10.0.0.3"],"alert_after":5,"stop_after":8,"updated_at":"2026-01-01T00:00:00Z"}' > "$status"
 echo "SCRIPT STOPPED"
 exit 3
 `
@@ -285,8 +285,11 @@ func TestUploadRecordsClientAndRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get() error = %v", err)
 	}
-	if got.Round.Targets != 3 || got.Round.AlertAfter != 5 || got.Round.StopAfter != 8 {
+	if got.Round.Targets != 3 || got.Round.ActiveTargets != 3 || got.Round.AlertAfter != 5 || got.Round.StopAfter != 8 {
 		t.Errorf("round status = %+v", got.Round)
+	}
+	if len(got.Round.StoppedTargets) != 0 {
+		t.Errorf("stopped targets = %v, want none while every target earns flags", got.Round.StoppedTargets)
 	}
 
 	// Скрипт виден только своему клиенту, если не запрошены все
@@ -491,6 +494,13 @@ func TestStatusOfDeadScriptAfterRestart(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "bbbb2222", "status.json"), `{"round":8,"rounds_without_flags":8,"stop_after":8}`)
 	writeFile(t, filepath.Join(dir, "cccc3333", "meta.json"), `{"id":"cccc3333","name":"w.sh","client":"10.0.0.7","path":"/nonexistent/w.sh","pid":99999999,"started_at":"2026-01-01T00:00:00Z"}`)
 
+	// Контроль эффективности отключил все цели: раундов без флагов ровно порог
+	writeFile(t, filepath.Join(dir, "dddd4444", "meta.json"), `{"id":"dddd4444","name":"v.sh","client":"10.0.0.7","path":"/nonexistent/v.sh","pid":99999999,"started_at":"2026-01-01T00:00:00Z"}`)
+	writeFile(t, filepath.Join(dir, "dddd4444", "status.json"), `{"round":5,"targets":2,"active_targets":0,"stopped_targets":["10.0.0.1","10.0.0.2"],"rounds_without_flags":3,"stop_after":3}`)
+	// Отключена только часть целей: скрипт не остановлен контролем, его убили снаружи
+	writeFile(t, filepath.Join(dir, "eeee5555", "meta.json"), `{"id":"eeee5555","name":"u.sh","client":"10.0.0.7","path":"/nonexistent/u.sh","pid":99999999,"started_at":"2026-01-01T00:00:00Z"}`)
+	writeFile(t, filepath.Join(dir, "eeee5555", "status.json"), `{"round":4,"targets":2,"active_targets":1,"stopped_targets":["10.0.0.1"],"rounds_without_flags":0,"stop_after":3}`)
+
 	third, err := NewSupervisor(dir, binary)
 	if err != nil {
 		t.Fatalf("NewSupervisor() error = %v", err)
@@ -499,7 +509,10 @@ func TestStatusOfDeadScriptAfterRestart(t *testing.T) {
 	for _, info := range third.List() {
 		statuses[info.ID] = info.Status
 	}
-	want := map[string]string{"aaaa1111": StatusStopped, "bbbb2222": StatusIneffective, "cccc3333": StatusStopped}
+	want := map[string]string{
+		"aaaa1111": StatusStopped, "bbbb2222": StatusIneffective, "cccc3333": StatusStopped,
+		"dddd4444": StatusIneffective, "eeee5555": StatusStopped,
+	}
 	for id, status := range want {
 		if statuses[id] != status {
 			t.Errorf("script %s status = %q, want %q", id, statuses[id], status)

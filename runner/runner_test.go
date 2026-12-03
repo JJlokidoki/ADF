@@ -401,6 +401,9 @@ func TestRunStopsScriptWithoutAcceptedFlags(t *testing.T) {
 	if ineffective.Rounds != 5 {
 		t.Errorf("Rounds = %d, want 5", ineffective.Rounds)
 	}
+	if ineffective.Target != "10.0.0.1" {
+		t.Errorf("Target = %q, want the only target", ineffective.Target)
+	}
 
 	// Скрипт останавливается сразу после раунда остановки
 	if runs, err := db.GetRecentLogs(script, 100); err != nil || len(runs) != 5 {
@@ -408,8 +411,149 @@ func TestRunStopsScriptWithoutAcceptedFlags(t *testing.T) {
 	}
 
 	// Предупреждение выдаётся в каждом раунде от порога до остановки
-	if got := strings.Count(logs.String(), "script brings no accepted flags"); got != 2 {
+	if got := strings.Count(logs.String(), "target brings no accepted flags"); got != 2 {
 		t.Errorf("alerts = %d, want 2; log:\n%s", got, logs.String())
+	}
+	// Строка называет и скрипт, и цель
+	if line := firstLineWith(logs.String(), "target brings no accepted flags"); !strings.Contains(line, "script=exp.sh") || !strings.Contains(line, "target=10.0.0.1") {
+		t.Errorf("alert line lacks the script or the target: %q", line)
+	}
+}
+
+// firstLineWith возвращает первую строку лога, содержащую sub.
+func firstLineWith(log, sub string) string {
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, sub) {
+			return line
+		}
+	}
+	return ""
+}
+
+// runsForTarget считает записи о запусках скрипта по одной цели.
+func runsForTarget(t *testing.T, db *database.DB, script, target string) int {
+	t.Helper()
+
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM script_runs WHERE script_path = ? AND target_ip = ?", script, target).Scan(&count); err != nil {
+		t.Fatalf("counting runs: %v", err)
+	}
+	return count
+}
+
+// waitForStatus ждёт отчёт о раунде, удовлетворяющий условию, и возвращает его.
+func waitForStatus(t *testing.T, reports <-chan RoundStatus, met func(RoundStatus) bool) RoundStatus {
+	t.Helper()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case status := <-reports:
+			if met(status) {
+				return status
+			}
+		case <-deadline:
+			t.Fatal("no round status met the condition")
+		}
+	}
+}
+
+func TestRunStopsOnlyDeadTarget(t *testing.T) {
+	db := openTestDB(t)
+	logs := captureLogs(t)
+	// Флаг приносит только первая цель, вторая мертва с первого раунда
+	script := writeScript(t, `if [ "$1" = "10.0.0.1" ]; then echo "FLAG{$(date +%s%N)-$$}"; fi`)
+
+	flagChan := make(chan string, 10)
+	reports := make(chan RoundStatus, 64)
+	// Порог 2 раунда, отключение после 3-го
+	r := New(db, script, []string{"10.0.0.1", "10.0.0.2"}, 10*time.Second, 2, 0, testFlagRegex, flagChan, 2).
+		WithRoundFlush(fakeChecksystem(db, flagChan, "VALID")).
+		WithRoundStatus(func(status RoundStatus) {
+			select {
+			case reports <- status:
+			default:
+			}
+		})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+
+	// Мёртвая цель отключается после третьего раунда, живая продолжает работать
+	stopped := waitForStatus(t, reports, func(status RoundStatus) bool { return len(status.StoppedTargets) == 1 })
+	if stopped.Round != 3 || stopped.StoppedTargets[0] != "10.0.0.2" || stopped.ActiveTargets != 1 {
+		t.Errorf("status = %+v, want round 3 with only 10.0.0.2 stopped", stopped)
+	}
+
+	// Два раунда спустя запуски по мёртвой цели не повторяются, по живой идут
+	waitForRuns(t, db, script, 8)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run() did not return after cancel")
+	}
+
+	if dead := runsForTarget(t, db, script, "10.0.0.2"); dead != 3 {
+		t.Errorf("dead target was run %d times, want 3", dead)
+	}
+	if alive := runsForTarget(t, db, script, "10.0.0.1"); alive < 5 {
+		t.Errorf("alive target was run %d times, want at least 5", alive)
+	}
+	if got := strings.Count(logs.String(), "target stopped by the effectiveness control"); got != 1 {
+		t.Errorf("stops = %d, want 1; log:\n%s", got, logs.String())
+	}
+	if line := firstLineWith(logs.String(), "target stopped by the effectiveness control"); !strings.Contains(line, "script=exp.sh") || !strings.Contains(line, "target=10.0.0.2") {
+		t.Errorf("stop line lacks the script or the target: %q", line)
+	}
+}
+
+func TestRunStopsWhenLastTargetStops(t *testing.T) {
+	db := openTestDB(t)
+	dir := t.TempDir()
+	// Первая цель мертва с первого раунда; вторая приносит флаг два раунда и замолкает
+	script := writeScript(t, `case "$1" in 10.0.0.1) exit 0;; esac`+"\n"+
+		`n=$(( $(cat "`+dir+`/$1.cnt" 2>/dev/null || echo 0) + 1 ))`+"\n"+
+		`echo $n > "`+dir+`/$1.cnt"`+"\n"+
+		`[ "$n" -le 2 ] && echo "FLAG{$1-$n}"`)
+
+	var reports []RoundStatus
+	flagChan := make(chan string, 10)
+	// Порог 2 раунда, отключение после 3-го
+	r := New(db, script, []string{"10.0.0.1", "10.0.0.2"}, 10*time.Second, 2, 0, testFlagRegex, flagChan, 2).
+		WithRoundFlush(fakeChecksystem(db, flagChan, "VALID")).
+		WithRoundStatus(func(status RoundStatus) { reports = append(reports, status) })
+
+	err := r.Run(context.Background())
+
+	// Цели отключаются в разных раундах: первая после 3-го, вторая после 5-го.
+	// Скрипт останавливается с отключением последней
+	var ineffective *IneffectiveError
+	if !errors.As(err, &ineffective) {
+		t.Fatalf("Run() error = %v, want *IneffectiveError", err)
+	}
+	if ineffective.Target != "10.0.0.2" || ineffective.Rounds != 3 {
+		t.Errorf("IneffectiveError = %+v, want target 10.0.0.2 after 3 rounds", ineffective)
+	}
+	if len(reports) != 5 {
+		t.Fatalf("reports = %d, want 5; %+v", len(reports), reports)
+	}
+	if len(reports[2].StoppedTargets) != 1 || reports[2].StoppedTargets[0] != "10.0.0.1" || reports[2].ActiveTargets != 1 {
+		t.Errorf("report 3 = %+v, want only 10.0.0.1 stopped", reports[2])
+	}
+	if last := reports[4]; last.ActiveTargets != 0 || len(last.StoppedTargets) != 2 || last.RoundsWithoutFlags != 3 {
+		t.Errorf("report 5 = %+v, want both targets stopped", last)
+	}
+	if dead := runsForTarget(t, db, script, "10.0.0.1"); dead != 3 {
+		t.Errorf("first target was run %d times, want 3", dead)
+	}
+	if late := runsForTarget(t, db, script, "10.0.0.2"); late != 5 {
+		t.Errorf("second target was run %d times, want 5", late)
 	}
 }
 
@@ -499,7 +643,7 @@ func TestRunKeepsRunningWhileFlagsAccepted(t *testing.T) {
 		t.Fatal("Run() did not return after cancel")
 	}
 
-	if strings.Contains(logs.String(), "script brings no accepted flags") {
+	if strings.Contains(logs.String(), "target brings no accepted flags") {
 		t.Errorf("an alert was issued while flags were being accepted; log:\n%s", logs.String())
 	}
 	// Флаг раунда, прерванного отменой, остаётся неотправленным - его не учитываем
@@ -576,6 +720,14 @@ func TestRunReportsRoundStatus(t *testing.T) {
 		if report.RoundsWithoutFlags != i+1 || report.UpdatedAt.IsZero() {
 			t.Errorf("report %d = %+v, want the counter %d and a timestamp", i+1, report, i+1)
 		}
+		// Обе цели бесполезны одинаково и отключаются в одном раунде
+		wantStopped := 0
+		if i == 2 {
+			wantStopped = 2
+		}
+		if report.ActiveTargets != 2-wantStopped || len(report.StoppedTargets) != wantStopped {
+			t.Errorf("report %d = %+v, want %d targets stopped", i+1, report, wantStopped)
+		}
 	}
 }
 
@@ -583,15 +735,34 @@ func TestRunReportsDisabledMonitoring(t *testing.T) {
 	db := openTestDB(t)
 	script := writeScript(t, `echo "nothing"`)
 
-	var reports []RoundStatus
+	// Отчёты читаются из канала: запись о запуске появляется в начале раунда,
+	// до отчёта, и ждать её - гонка
+	reports := make(chan RoundStatus, 16)
 	r := New(db, script, []string{"10.0.0.1"}, 10*time.Second, 1, 0, testFlagRegex, make(chan string, 1), 0).
-		WithRoundStatus(func(status RoundStatus) { reports = append(reports, status) })
+		WithRoundStatus(func(status RoundStatus) {
+			select {
+			case reports <- status:
+			default:
+			}
+		})
 
 	// Контроль выключен: раунды идут до отмены, пороги в отчёте нулевые
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- r.Run(ctx) }()
-	waitForRuns(t, db, script, 2)
+
+	var first RoundStatus
+	for i := 0; i < 2; i++ {
+		select {
+		case report := <-reports:
+			if i == 0 {
+				first = report
+			}
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("Run() did not report two rounds")
+		}
+	}
 	cancel()
 	select {
 	case <-done:
@@ -599,11 +770,8 @@ func TestRunReportsDisabledMonitoring(t *testing.T) {
 		t.Fatal("Run() did not return after cancel")
 	}
 
-	if len(reports) < 2 {
-		t.Fatalf("reports = %d, want at least one per round", len(reports))
-	}
-	if reports[0].AlertAfter != 0 || reports[0].StopAfter != 0 {
-		t.Errorf("report = %+v, want zero thresholds", reports[0])
+	if first.Round != 1 || first.AlertAfter != 0 || first.StopAfter != 0 {
+		t.Errorf("first report = %+v, want round 1 with zero thresholds", first)
 	}
 }
 
@@ -895,7 +1063,7 @@ func TestRunEffectivenessMonitoringDisabled(t *testing.T) {
 		t.Fatal("Run() did not return after cancel")
 	}
 
-	if strings.Contains(logs.String(), "script brings no accepted flags") {
+	if strings.Contains(logs.String(), "target brings no accepted flags") {
 		t.Error("an alert was issued while monitoring is disabled")
 	}
 }
