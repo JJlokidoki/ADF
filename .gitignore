@@ -3,3 +3,4 @@ farm
 .DS_Store
 # Состояние фермы для Docker: база, скрипты и секрет сервера
 farm-state/
+,zcode
