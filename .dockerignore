@@ -1,0 +1,6 @@
+.git
+.zcode
+farm
+*.db
+*.db-*
+config.toml
